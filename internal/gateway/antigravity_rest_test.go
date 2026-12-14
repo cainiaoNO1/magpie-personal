@@ -223,7 +223,13 @@ func TestAntigravityTurnedAwayIsForeseen(t *testing.T) {
 }
 
 // A 429 that really is the plan used up — no such system prompt asking —
-// still rests the account, as it did (#147, #530).
+// still rests the model, and for the minute its capacity takes rather than
+// the quarter of an hour a quota guess takes (antigravityCapacityRest). On
+// 145 the same account refused gemini-3.8-flash with these words four times
+// over two minutes, then answered the same prompts thirteen minutes later
+// with its reading untouched: the words were about capacity, not the plan.
+// Rested a quarter of an hour, the model was asked nowhere while the agent
+// retried, and each retry pushed that quarter of an hour further out.
 func TestAntigravityQuotaStillRests(t *testing.T) {
 	s, askedUsage := antigravityTurnedAwayGroup(t, []string{"u@example.com"}, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -235,16 +241,80 @@ func TestAntigravityQuotaStillRests(t *testing.T) {
 	}
 	r := lastRoute(s)
 	if len(r.Tries) != 2 || r.Tries[0].Status != 429 || r.Tries[0].Fail != failQuota || r.Tries[0].Rest == nil {
-		t.Fatalf("the used-up try: %+v", r.Tries)
+		t.Fatalf("the refused try: %+v", r.Tries)
 	}
-	if d := time.Until(r.Tries[0].Rest.Until); d < 14*time.Minute || d > 15*time.Minute {
-		t.Fatalf("rests %v, not the 15 minutes a used-up plan takes", d)
+	if d := time.Until(r.Tries[0].Rest.Until); d < 50*time.Second || d > time.Minute {
+		t.Fatalf("rests %v, not the minute its capacity comes back in", d)
+	}
+	if r.Tries[0].Rest.By != "cooldown" || r.Tries[0].Rest.Failures != 1 {
+		t.Fatalf("the rest is %q after %d refusals: %+v", r.Tries[0].Rest.By, r.Tries[0].Rest.Failures, r.Tries[0].Rest)
 	}
 	if *askedUsage != 1 {
 		t.Fatalf("the account's usage was asked again %d times, once as it was", *askedUsage)
 	}
-	if _, ok := restOf("antigravity@u@example.com"); !ok {
-		t.Fatal("antigravity@u@example.com doesn't rest for a plan used up")
+	// the model's alone: its siblings draw on pools of their own and answer
+	if _, ok := restOf("antigravity@u@example.com/m"); !ok {
+		t.Fatalf("the model doesn't rest: %v", rests())
+	}
+	if _, ok := restOf("antigravity@u@example.com"); ok {
+		t.Fatalf("the whole account rests for one model's capacity: %v", rests())
+	}
+}
+
+// The ladder: a minute, twice as long each time it is refused once its rest
+// has ended; a retry inside the rest leaves both the count and the end where
+// they are, so an agent retrying doesn't push its own recovery out; and the
+// longest is antigravityCapacityMost.
+func TestAntigravityCapacityRestClimbs(t *testing.T) {
+	fresh(t)
+	c := candidate{p: provider.Provider{ID: "antigravity"}, model: "gemini-3.8-flash", rest: "antigravity"}
+	id := c.restID()
+	now := time.Now()
+	keep := func(end time.Time, by string, n int) {
+		restingUntil.Lock()
+		restingUntil.m[id] = end
+		restingUntil.note[id] = Rest{Why: failQuota, By: by, Failures: n, Until: end, Key: id, Model: c.model}
+		restingUntil.Unlock()
+	}
+
+	d, by, n := antigravityCapacityRest(c, now)
+	if d != time.Minute || by != "cooldown" || n != 1 {
+		t.Fatalf("the first: %v by %q after %d", d, by, n)
+	}
+	keep(now.Add(d), by, n)
+
+	// a retry 20s in: the rest it already took, and neither count nor end moves
+	lat := now.Add(20 * time.Second)
+	d2, by2, n2 := antigravityCapacityRest(c, lat)
+	if d2 != 40*time.Second || n2 != 1 || by2 != "cooldown" {
+		t.Fatalf("inside the rest: %v by %q after %d, want the 40s left of it", d2, by2, n2)
+	}
+	if end := lat.Add(d2); !end.Equal(now.Add(time.Minute)) {
+		t.Fatalf("a retry pushed the rest out to %v", end)
+	}
+
+	// refused again once it has ended: twice as long
+	at := now.Add(time.Minute + time.Second)
+	d3, by3, n3 := antigravityCapacityRest(c, at)
+	if d3 != 2*time.Minute || by3 != "backoff" || n3 != 2 {
+		t.Fatalf("after its rest: %v by %q after %d", d3, by3, n3)
+	}
+	keep(at.Add(d3), by3, n3)
+	at = at.Add(d3)
+
+	// and it climbs, doubling, to the most and not past it
+	for want := 3; want <= 6; want++ {
+		d, by, got := antigravityCapacityRest(c, at.Add(time.Second))
+		if wantD := min(antigravityCapacityFirst<<min(want-1, 10), antigravityCapacityMost); d != wantD || by != "backoff" || got != want {
+			t.Fatalf("refusal %d: %v by %q, want %v", want, d, by, wantD)
+		}
+		keep(at.Add(time.Second+d), by, got)
+		at = at.Add(time.Second + d)
+	}
+	// one whose rest ended long ago starts the ladder over
+	keep(now, "backoff", 5)
+	if d, by, n := antigravityCapacityRest(c, now.Add(antigravityCapacityForget+time.Minute)); d != time.Minute || by != "cooldown" || n != 1 {
+		t.Fatalf("after the forgetting: %v by %q after %d", d, by, n)
 	}
 }
 

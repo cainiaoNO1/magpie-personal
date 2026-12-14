@@ -210,6 +210,23 @@ const (
 	// the next starts a new run
 	slowRests  = 2
 	slowForget = 30 * time.Minute
+	// antigravityCapacityFirst is how long Antigravity sits out its resetless
+	// "Resource has been exhausted (e.g. check quota)" the first time,
+	// antigravityCapacityMost the longest it climbs to, and
+	// antigravityCapacityForget how long after one's rest ended the next
+	// starts the ladder over (antigravityCapacityRest). Its words are about
+	// capacity for the model, not the plan's allowance — the allowance's own
+	// refusal names when it resets — and capacity comes back in seconds: on
+	// 145 the same account refused gemini-3.8-flash with these words four
+	// times over two minutes, then answered the same prompts thirteen
+	// minutes later with its reading untouched (Gemini 5h used 1%). Held to
+	// the quarter of an hour a quota guess takes, one such moment was a
+	// quarter of an hour in which no request of the model was sent at all,
+	// and every retry pushed that quarter of an hour further out: a later
+	// rest replaced the earlier one
+	antigravityCapacityFirst  = time.Minute
+	antigravityCapacityMost   = 8 * time.Minute
+	antigravityCapacityForget = 10 * time.Minute
 )
 
 // creditLadder is how long a key its vendor says is out of money sits
@@ -1364,6 +1381,14 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			// asked again every hour, whatever rest the user set)
 			d, r.By = w, "retry-after"
 		}
+		// Antigravity's resetless refusal is capacity for the model, not the
+		// plan's allowance used up (which names when it resets): neither the
+		// refusal nor its headers named a time, so it takes the minute's
+		// ladder rather than the quarter of an hour a quota guess takes
+		// (antigravityCapacityRest)
+		if r.By == "quota" && own <= 0 && antigravityCapacity(c, body) {
+			d, r.By, r.Failures = antigravityCapacityRest(c, now)
+		}
 		// a month's allowance whose refusal named its reset is out till
 		// then, past the week's cap (#3276); nothing else is held longer
 		guessed = r.By == "quota" && own <= 0
@@ -1516,6 +1541,12 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 	// rested the account, and its free models went nowhere). A free model
 	// the vendor refuses all the same rests on its own refusal.
 	if (why == failCredit || why == failQuota) && c.p.PaidBesideFree(c.model) {
+		id = c.restID()
+	}
+	// Antigravity's resetless refusal is the model's: its sibling models draw
+	// on pools of their own and still answer, so the account isn't rested
+	// whole for one model's capacity (antigravityCapacity)
+	if why == failQuota && antigravityCapacity(c, body) {
 		id = c.restID()
 	}
 	if remoteModelRest(c, why, header) {
@@ -1722,6 +1753,50 @@ func (s *Server) rateRest(c candidate, header http.Header, body []byte, sharedPo
 	}
 	if said > 0 && said >= d {
 		d, by = said, saidBy
+	}
+	return d, by, n
+}
+
+// antigravityCapacity says the refusal is Antigravity's resetless "Resource
+// has been exhausted (e.g. check quota)": its words for want of capacity for
+// the model, as against the plan's own allowance used up, which names when it
+// resets ("You have exhausted your capacity on this model. Your quota will
+// reset after 3h19m30s.", resetsAfter — #1425). A request's own system prompt
+// it turns away (antigravityTurnedAway) is told apart before this, by the
+// prompt, and rests nobody at all.
+func antigravityCapacity(c candidate, body []byte) bool {
+	return accountAgent(c.p) == "antigravity" && antigravityRefuses(string(body)) && resetsAfter(body) == 0
+}
+
+// antigravityCapacityRest is how long such a model sits out: a minute, twice
+// as long each time it is refused again once its rest has ended, up to
+// antigravityCapacityMost, and never past antigravityCapacityForget after the
+// last one. Failing again while it still rests keeps the count where it is,
+// so an agent retrying doesn't climb the ladder; and the rest that stands is
+// left where it ends rather than replaced by one that ends later, which is
+// how a quarter of an hour used to slide forward for as long as the agent
+// kept trying.
+func antigravityCapacityRest(c candidate, now time.Time) (time.Duration, string, int) {
+	id := c.restID()
+	n := 1
+	restingUntil.Lock()
+	prev, had := restingUntil.note[id]
+	until := restingUntil.m[id]
+	restingUntil.Unlock()
+	if had && prev.Why == failQuota {
+		switch {
+		case now.Before(until):
+			if prev.By == "" {
+				prev.By = "cooldown"
+			}
+			return until.Sub(now), prev.By, max(prev.Failures, 1)
+		case now.Sub(until) < antigravityCapacityForget:
+			n = max(prev.Failures, 1) + 1
+		}
+	}
+	d, by := min(antigravityCapacityFirst<<min(n-1, 10), antigravityCapacityMost), "cooldown"
+	if n > 1 {
+		by = "backoff"
 	}
 	return d, by, n
 }
